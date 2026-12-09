@@ -689,12 +689,22 @@ internal ref struct JsonRepairStateMachine
                     break;
                 }
 
-                // "{a: b c: d}" is a missing comma. Stop before the whitespace that introduces the next key.
-                if (stopAtNextKey && (c is ' ' or '\t' or '\u00A0') && LooksLikeNextKey(input, i)) {
-                    break;
+                // One lookahead per gap. Checking every space rescans the rest of the run.
+                if (stopAtNextKey && IsKeyGap(c)) {
+                    if (LooksLikeNextKey(input, i)) {
+                        break;
+                    }
+                    i = SkipKeyGap(input, i);
+                    continue;
                 }
             }
             else if (!IsUrlChar(c)) {
+                // A space ends the URL, not the value ("see https://example.com today").
+                // Reprocess it so a later "key:" can still split and other prose stays.
+                if (IsKeyGap(c)) {
+                    inUrl = false;
+                    continue;
+                }
                 // Apostrophes are URL characters, so they must not use the general value stop.
                 break;
             }
@@ -741,9 +751,14 @@ internal ref struct JsonRepairStateMachine
         return (uint)j < (uint)input.Length && IsRepairedValueStart(input[j]);
     }
 
+    private static bool IsKeyGap(char c)
+    {
+        return c is ' ' or '\t' or '\u00A0';
+    }
+
     private static int SkipKeyGap(ReadOnlySpan<char> input, int index)
     {
-        while ((uint)index < (uint)input.Length && input[index] is ' ' or '\t' or '\u00A0') {
+        while ((uint)index < (uint)input.Length && IsKeyGap(input[index])) {
             index++;
         }
         return index;

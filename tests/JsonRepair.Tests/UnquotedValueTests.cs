@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using AwesomeAssertions;
@@ -66,6 +67,8 @@ public class UnquotedValueTests
     [InlineData("{a: contact mailto:user@example.com}", "{\"a\":\"contact mailto:user@example.com\"}")]
     [InlineData("{a: https://example.com/a//b}", "{\"a\":\"https://example.com/a//b\"}")]
     [InlineData("{a: see https://example.com}", "{\"a\":\"see https://example.com\"}")]
+    [InlineData("{a: see https://example.com today}", "{\"a\":\"see https://example.com today\"}")]
+    [InlineData("{a: https://example.com/a today}", "{\"a\":\"https://example.com/a today\"}")]
     [InlineData("{a: see https://example.com/a//b, id: 1}", "{\"a\":\"see https://example.com/a//b\",\"id\":1}")]
     [InlineData("{a: notes file:readme.txt}", "{\"a\":\"notes file:readme.txt\"}")]
     [InlineData("{$ref: 1}", "{\"$ref\":1}")]
@@ -112,6 +115,7 @@ public class UnquotedValueTests
     [InlineData("{a: b $ref: item}", "{\"a\":\"b\",\"$ref\":\"item\"}")]
     [InlineData("{a: {b: c d: e}}", "{\"a\":{\"b\":\"c\",\"d\":\"e\"}}")]
     [InlineData("{a: b https://example.com c: d}", "{\"a\":\"b https://example.com\",\"c\":\"d\"}")]
+    [InlineData("{a: see https://example.com c: d}", "{\"a\":\"see https://example.com\",\"c\":\"d\"}")]
     [InlineData("{a: b mailto:user@x.com c: d}", "{\"a\":\"b mailto:user@x.com\",\"c\":\"d\"}")]
     [InlineData("{a: b file: readme}", "{\"a\":\"b\",\"file\":\"readme\"}")]
     [InlineData("{a: b data: 1}", "{\"a\":\"b\",\"data\":1}")]
@@ -126,6 +130,31 @@ public class UnquotedValueTests
             .Should().BeTrue(because: stringReason);
         JsonSemanticEquality.Equals(expected, RepairUtf8(input), out string utf8Reason)
             .Should().BeTrue(because: utf8Reason);
+    }
+
+    [Fact]
+    public void BothEngines_ShouldRepairALongWhitespaceRunInLinearTime()
+    {
+        // Looking ahead from every space makes this quadratic. 100k gaps must stay cheap on both engines.
+        // NBSP is one char here and two UTF-8 bytes; skipping the whole run keeps that linear too.
+        const int count = 100_000;
+        var watch = Stopwatch.StartNew();
+
+        string spaces = "{a: b" + new string(' ', count) + "}";
+        JsonSemanticEquality.Equals("{\"a\":\"b\"}", JsonRepairEngine.Repair(spaces), out string spaceReason)
+            .Should().BeTrue(because: spaceReason);
+        JsonSemanticEquality.Equals("{\"a\":\"b\"}", RepairUtf8(spaces), out string spaceUtf8Reason)
+            .Should().BeTrue(because: spaceUtf8Reason);
+
+        string nbsp = "{a: b" + new string('\u00A0', count) + "}";
+        string viaString = JsonRepairEngine.Repair(nbsp);
+        string viaUtf8 = RepairUtf8(nbsp);
+        JsonSemanticEquality.Equals(viaString, viaUtf8, out string nbspReason)
+            .Should().BeTrue(because: nbspReason);
+        Parse(viaString);
+
+        watch.Stop();
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2));
     }
 
     [Fact]

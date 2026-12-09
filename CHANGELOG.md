@@ -45,7 +45,9 @@ changes, each patch is bug fixes only. Pin an exact minor in production.
   glued to that colon (`mailto:user@host`, `https://…`, `file:readme`). josdejong
   jsonrepair v3.15.0 keeps `{a: b c: d}` as one string and throws on `{a: 12:30}`;
   splitting the missing comma matches the more likely intent, and a time stays a
-  value. Corpus parity stays **215/427**.
+  value. Text after a URL stays in the value (`see https://example.com today`).
+  The lookahead runs once per whitespace run, including a run of NBSP, so a long
+  gap stays linear. Corpus parity stays **215/427**.
 - Unquoted values inside an object or array now keep `/` and `+`. `{file: src/app.cs}`
   becomes `{"file":"src/app.cs"}`, `{path: a/b}` becomes `{"path":"a/b"}`, and
   `{lang: C++}` becomes `{"lang":"C++"}`. `//` and `/*` still start a comment at a

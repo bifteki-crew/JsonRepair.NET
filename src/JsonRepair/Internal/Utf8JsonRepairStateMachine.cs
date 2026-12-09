@@ -722,12 +722,24 @@ internal ref struct Utf8JsonRepairStateMachine
                     break;
                 }
 
-                // "{a: b c: d}" is a missing comma. Stop before the whitespace that introduces the next key.
-                if (stopAtNextKey && IsKeyGapAt(input, i) && LooksLikeNextKey(input, i)) {
-                    break;
+                // One lookahead per gap. Checking every space rescans the rest of the run.
+                // NBSP is two bytes; SkipKeyGap consumes the whole sequence, so the next byte is not scanned again.
+                if (stopAtNextKey && IsKeyGapAt(input, i)) {
+                    if (LooksLikeNextKey(input, i)) {
+                        break;
+                    }
+                    i = SkipKeyGap(input, i);
+                    continue;
                 }
             }
             else if (!IsUrlChar(input[i])) {
+                // A space ends the URL, not the value ("see https://example.com today").
+                // Reprocess it so a later "key:" can still split and other prose stays.
+                // NBSP is not a URL byte; IsKeyGapAt recognises the two-byte sequence.
+                if (IsKeyGapAt(input, i)) {
+                    inUrl = false;
+                    continue;
+                }
                 // Apostrophes are URL characters, so they must not use the general value stop.
                 break;
             }
