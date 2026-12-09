@@ -671,6 +671,9 @@ internal ref struct JsonRepairStateMachine
     {
         int i = start;
         bool inUrl = false;
+        // Split only while the value so far is one identifier. A kept gap or any other character
+        // ("done.", "the error", a URL) means later "key:" text is prose, not a missing comma.
+        bool singleToken = true;
         while (i < input.Length) {
             char c = input[i];
             if (!inUrl) {
@@ -683,6 +686,7 @@ internal ref struct JsonRepairStateMachine
                 if (c == '/' && i + 1 < input.Length && input[i + 1] is '/' or '*') {
                     if (input[i + 1] == '/' && IsUrlSchemeAt(input, start, i)) {
                         inUrl = true;
+                        singleToken = false;
                         i += 2;
                         continue;
                     }
@@ -691,11 +695,16 @@ internal ref struct JsonRepairStateMachine
 
                 // One lookahead per gap. Checking every space rescans the rest of the run.
                 if (stopAtNextKey && IsKeyGap(c)) {
-                    if (LooksLikeNextKey(input, i)) {
+                    if (singleToken && LooksLikeNextKey(input, i)) {
                         break;
                     }
+                    singleToken = false;
                     i = SkipKeyGap(input, i);
                     continue;
+                }
+
+                if (singleToken && !IsSingleTokenChar(c, atStart: i == start)) {
+                    singleToken = false;
                 }
             }
             else if (!IsUrlChar(c)) {
@@ -762,6 +771,11 @@ internal ref struct JsonRepairStateMachine
             index++;
         }
         return index;
+    }
+
+    private static bool IsSingleTokenChar(char c, bool atStart)
+    {
+        return atStart ? IsAsciiKeyStart(c) : IsAsciiKeyChar(c);
     }
 
     private static bool IsAsciiKeyStart(char c)

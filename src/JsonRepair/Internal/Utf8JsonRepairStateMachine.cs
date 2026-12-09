@@ -705,6 +705,9 @@ internal ref struct Utf8JsonRepairStateMachine
     {
         int i = start;
         bool inUrl = false;
+        // Split only while the value so far is one identifier. A kept gap or any other character
+        // ("done.", "the error", a URL) means later "key:" text is prose, not a missing comma.
+        bool singleToken = true;
         while (i < input.Length) {
             if (!inUrl) {
                 if (IsUnquotedValueStop(input[i]) || IsCurlyQuoteAt(input, i)) {
@@ -716,6 +719,7 @@ internal ref struct Utf8JsonRepairStateMachine
                 if (input[i] == (byte)'/' && i + 1 < input.Length && input[i + 1] is (byte)'/' or (byte)'*') {
                     if (input[i + 1] == (byte)'/' && IsUrlSchemeAt(input, start, i)) {
                         inUrl = true;
+                        singleToken = false;
                         i += 2;
                         continue;
                     }
@@ -725,11 +729,16 @@ internal ref struct Utf8JsonRepairStateMachine
                 // One lookahead per gap. Checking every space rescans the rest of the run.
                 // NBSP is two bytes; SkipKeyGap consumes the whole sequence, so the next byte is not scanned again.
                 if (stopAtNextKey && IsKeyGapAt(input, i)) {
-                    if (LooksLikeNextKey(input, i)) {
+                    if (singleToken && LooksLikeNextKey(input, i)) {
                         break;
                     }
+                    singleToken = false;
                     i = SkipKeyGap(input, i);
                     continue;
+                }
+
+                if (singleToken && !IsSingleTokenByte(input[i], atStart: i == start)) {
+                    singleToken = false;
                 }
             }
             else if (!IsUrlChar(input[i])) {
@@ -807,6 +816,11 @@ internal ref struct Utf8JsonRepairStateMachine
             break;
         }
         return index;
+    }
+
+    private static bool IsSingleTokenByte(byte b, bool atStart)
+    {
+        return atStart ? IsAsciiKeyStart(b) : IsAsciiKeyChar(b);
     }
 
     private static bool IsAsciiKeyStart(byte b)
