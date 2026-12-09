@@ -59,7 +59,15 @@ public class UnquotedValueTests
     [InlineData("{\u0661: 1}", "{\"\u0661\":1}")]
     [InlineData("{a: null@example.com}", "{\"a\":\"null@example.com\"}")]
     [InlineData("[true\u00A9]", "[\"true\u00A9\"]")]
-    [InlineData("{a: b c: d}", "{\"a\":\"b c: d\"}")]
+    [InlineData("{a: hello: world}", "{\"a\":\"hello: world\"}")]
+    [InlineData("{a: 12:30}", "{\"a\":\"12:30\"}")]
+    [InlineData("{a: meet at 12:30}", "{\"a\":\"meet at 12:30\"}")]
+    [InlineData("{a: mailto:user@example.com}", "{\"a\":\"mailto:user@example.com\"}")]
+    [InlineData("{a: contact mailto:user@example.com}", "{\"a\":\"contact mailto:user@example.com\"}")]
+    [InlineData("{a: https://example.com/a//b}", "{\"a\":\"https://example.com/a//b\"}")]
+    [InlineData("{a: see https://example.com}", "{\"a\":\"see https://example.com\"}")]
+    [InlineData("{a: see https://example.com/a//b, id: 1}", "{\"a\":\"see https://example.com/a//b\",\"id\":1}")]
+    [InlineData("{a: notes file:readme.txt}", "{\"a\":\"notes file:readme.txt\"}")]
     [InlineData("{$ref: 1}", "{\"$ref\":1}")]
     [InlineData("{foo$: 1}", "{\"foo$\":1}")]
     [InlineData("{2:2}", "{\"2\":2}")]
@@ -90,6 +98,47 @@ public class UnquotedValueTests
         string viaUtf8 = RepairUtf8(input);
         viaUtf8.Should().Be(expected);
         Parse(viaUtf8);
+    }
+
+    [Theory]
+    [InlineData("{a: b c: d}", "{\"a\":\"b\",\"c\":\"d\"}")]
+    [InlineData("{a: b c:d}", "{\"a\":\"b\",\"c\":\"d\"}")]
+    [InlineData("{a: b  c : d}", "{\"a\":\"b\",\"c\":\"d\"}")]
+    [InlineData("{a: b\tc: d}", "{\"a\":\"b\",\"c\":\"d\"}")]
+    [InlineData("{a: hello world c: next}", "{\"a\":\"hello world\",\"c\":\"next\"}")]
+    [InlineData("{a: b c: d e: f}", "{\"a\":\"b\",\"c\":\"d\",\"e\":\"f\"}")]
+    [InlineData("{a: b c: 1}", "{\"a\":\"b\",\"c\":1}")]
+    [InlineData("{a: b c: true}", "{\"a\":\"b\",\"c\":true}")]
+    [InlineData("{a: b $ref: item}", "{\"a\":\"b\",\"$ref\":\"item\"}")]
+    [InlineData("{a: {b: c d: e}}", "{\"a\":{\"b\":\"c\",\"d\":\"e\"}}")]
+    [InlineData("{a: b https://example.com c: d}", "{\"a\":\"b https://example.com\",\"c\":\"d\"}")]
+    [InlineData("{a: b mailto:user@x.com c: d}", "{\"a\":\"b mailto:user@x.com\",\"c\":\"d\"}")]
+    [InlineData("{a: b file: readme}", "{\"a\":\"b\",\"file\":\"readme\"}")]
+    [InlineData("{a: b data: 1}", "{\"a\":\"b\",\"data\":1}")]
+    [InlineData("{a: b\u00A0c: d}", "{\"a\":\"b\",\"c\":\"d\"}")]
+    [InlineData("[b c: d]", "[\"b c: d\"]")]
+    [InlineData("{a: [b c: d]}", "{\"a\":[\"b c: d\"]}")]
+    [InlineData("{a: b c:}", "{\"a\":\"b c:\"}")]
+    public void BothEngines_ShouldSplitUnquotedObjectValuesOnALaterKey(string input, string expected)
+    {
+        // The string engine may keep one structural space where it inserts the missing comma.
+        JsonSemanticEquality.Equals(expected, JsonRepairEngine.Repair(input), out string stringReason)
+            .Should().BeTrue(because: stringReason);
+        JsonSemanticEquality.Equals(expected, RepairUtf8(input), out string utf8Reason)
+            .Should().BeTrue(because: utf8Reason);
+    }
+
+    [Fact]
+    public void BothEngines_ShouldNotSplitUnquotedValuesWhenCommaInsertionIsOff()
+    {
+        const string input = "{a: b c: d}";
+        const string expected = "{\"a\":\"b c: d\"}";
+        var options = new JsonRepairOptions { InsertMissingCommas = false };
+
+        JsonSemanticEquality.Equals(expected, JsonRepairEngine.Repair(input, options), out string stringReason)
+            .Should().BeTrue(because: stringReason);
+        JsonSemanticEquality.Equals(expected, RepairUtf8(input, options), out string utf8Reason)
+            .Should().BeTrue(because: utf8Reason);
     }
 
     [Theory]
@@ -298,10 +347,10 @@ public class UnquotedValueTests
         RepairUtf8(input).Should().Be(expected);
     }
 
-    private static string RepairUtf8(string input)
+    private static string RepairUtf8(string input, JsonRepairOptions? options = null)
     {
         var writer = new ArrayBufferWriter<byte>();
-        JsonRepairEngine.Repair(Encoding.UTF8.GetBytes(input).AsSpan(), writer);
+        JsonRepairEngine.Repair(Encoding.UTF8.GetBytes(input).AsSpan(), writer, options);
         return Encoding.UTF8.GetString(writer.WrittenSpan);
     }
 

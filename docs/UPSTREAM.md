@@ -63,7 +63,7 @@ Counts below sum to the 242 baseline entries.
 Where the intended repair was ambiguous, both upstreams were installed at the pinned versions
 above and run directly rather than reasoned about. Recorded so the comparison is reproducible:
 
-| Input | josdejong `v3.15.0` | mangiucugna `v0.61.7` | JsonRepair.NET 0.2.0 |
+| Input | josdejong `v3.15.0` | mangiucugna `v0.61.7` | JsonRepair.NET |
 | :--- | :--- | :--- | :--- |
 | `8 67` | throws | `""` (its failure value) | throws |
 | `-2 7.241` | throws | `""` | throws |
@@ -72,6 +72,12 @@ above and run directly rather than reasoned about. Recorded so the comparison is
 | `n ull` | `"n ull"` | `""` | throws |
 | `{"a": n ull}` | `{"a": "n ull"}` | `{"a": "n ull"}` | throws |
 | `536,` | `536` | `""` | `536` (UTF-8) / throws (string) |
+| `{a: b c: d}` | `{"a": "b c: d"}` | `{"a": "b c: d"}` | `{"a":"b","c":"d"}` (whitespace + later key is a missing comma) |
+| `{a: 12:30}` | throws | `{"a": 12}` | `{"a":"12:30"}` (a time stays a value) |
+| `{a: mailto:user@example.com}` | `{"a": "mailto:user@example.com"}` | same | same |
+| `{a: see https://example.com}` | `{"a": "see https:"}` (`/` ends the value) | `{"a": "see https://example.com"}` | `{"a": "see https://example.com"}` |
+
+The last four rows were checked when missing commas between unquoted members were repaired. Both upstreams leave `{a: b c: d}` as one string. Splitting on a later key is deliberate: a missing comma is the more likely intent, and `{a: 12:30}` stays the time instead of throwing or dropping `:30`.
 
 **Neither upstream ever fuses tokens.** They insert a separator, quote the run as a string, or
 refuse. This settled a defect found by the fuzz harness in 0.2.0, where the UTF-8 engine repaired

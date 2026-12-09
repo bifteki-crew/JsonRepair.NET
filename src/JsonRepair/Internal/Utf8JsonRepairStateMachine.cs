@@ -283,7 +283,10 @@ internal ref struct Utf8JsonRepairStateMachine
 
                 // Unquoted string values inside an object or array: {a: hello world}, [a, b], https://...
                 if (quoteAsValue && (IsUnquotedValueStart(_input, index) || b is >= (byte)'0' and <= (byte)'9' or (byte)'-')) {
-                    int len = ScanUnquotedValueLength(_input, index);
+                    // Only an object value can be followed by another key. A missing comma is
+                    // "b c:" when InsertMissingCommas is on; with it off the value stays one string.
+                    bool stopAtNextKey = _options.InsertMissingCommas && _structureStack.Peek() == (byte)'{';
+                    int len = ScanUnquotedValueLength(_input, index, stopAtNextKey);
                     if (len > 0) {
                         SeparateFromPreviousValue(expectedValue);
                         FlushPendingComma();
@@ -662,7 +665,8 @@ internal ref struct Utf8JsonRepairStateMachine
     }
 
     // ',' '[' ']' '{' '}' CR LF and quotes end an unquoted value. '/' and '+' continue one
-    // (paths, C++). ':' does not end one either: colons belong inside values and only terminate keys.
+    // (paths, C++). ':' does not end one by itself: colons belong inside values (URLs, times)
+    // and only terminate keys. A later "key:" after whitespace ends the value early.
     private static bool IsUnquotedValueStop(byte b)
     {
         return b is (byte)',' or (byte)'[' or (byte)']' or (byte)'{' or (byte)'}' or (byte)'\n' or (byte)'\r' or (byte)'"' or (byte)'\'';
@@ -697,7 +701,7 @@ internal ref struct Utf8JsonRepairStateMachine
         return !IsUnquotedValueStop(b);
     }
 
-    private static int ScanUnquotedValueLength(ReadOnlySpan<byte> input, int start)
+    private static int ScanUnquotedValueLength(ReadOnlySpan<byte> input, int start, bool stopAtNextKey)
     {
         int i = start;
         bool inUrl = false;
@@ -707,13 +711,19 @@ internal ref struct Utf8JsonRepairStateMachine
                     break;
                 }
 
-                // // and /* start a comment only at a token boundary. scheme:// enters the URL.
+                // // and /* start a comment only at a token boundary. scheme:// enters the URL,
+                // including when the scheme follows other words ("see https://...").
                 if (input[i] == (byte)'/' && i + 1 < input.Length && input[i + 1] is (byte)'/' or (byte)'*') {
                     if (input[i + 1] == (byte)'/' && IsUrlSchemeAt(input, start, i)) {
                         inUrl = true;
                         i += 2;
                         continue;
                     }
+                    break;
+                }
+
+                // "{a: b c: d}" is a missing comma. Stop before the whitespace that introduces the next key.
+                if (stopAtNextKey && IsKeyGapAt(input, i) && LooksLikeNextKey(input, i)) {
                     break;
                 }
             }
@@ -732,6 +742,85 @@ internal ref struct Utf8JsonRepairStateMachine
         return i - start;
     }
 
+    // Whitespace, then an ASCII key, then ':', then a value: the next object member, not more of this string.
+    // A known scheme glued to its colon stays in the value ("mailto:user", "https://...", "file:readme").
+    // "file: readme" has a space after the colon, so "file" is a key. Digits are not keys, so "12:30" stays.
+    private static bool LooksLikeNextKey(ReadOnlySpan<byte> input, int index)
+    {
+        int j = SkipKeyGap(input, index);
+        if ((uint)j >= (uint)input.Length || !IsAsciiKeyStart(input[j])) {
+            return false;
+        }
+
+        int nameStart = j;
+        j++;
+        while ((uint)j < (uint)input.Length && IsAsciiKeyChar(input[j])) {
+            j++;
+        }
+
+        ReadOnlySpan<byte> name = input.Slice(nameStart, j - nameStart);
+        int nameEnd = j;
+        j = SkipKeyGap(input, nameEnd);
+        if ((uint)j >= (uint)input.Length || input[j] != (byte)':') {
+            return false;
+        }
+
+        int afterColon = j + 1;
+        if (j == nameEnd && (uint)afterColon < (uint)input.Length && UrlSchemes.IsKnown(name) && IsUrlChar(input[afterColon])) {
+            return false;
+        }
+
+        j = SkipKeyGap(input, afterColon);
+        return (uint)j < (uint)input.Length && IsRepairedValueStart(input, j);
+    }
+
+    private static bool IsKeyGapAt(ReadOnlySpan<byte> input, int index)
+    {
+        byte b = input[index];
+        return b is (byte)' ' or (byte)'\t' || IsNbspAt(input, index);
+    }
+
+    private static int SkipKeyGap(ReadOnlySpan<byte> input, int index)
+    {
+        while ((uint)index < (uint)input.Length) {
+            byte b = input[index];
+            if (b is (byte)' ' or (byte)'\t') {
+                index++;
+                continue;
+            }
+            if (IsNbspAt(input, index)) {
+                index += 2;
+                continue;
+            }
+            break;
+        }
+        return index;
+    }
+
+    private static bool IsAsciiKeyStart(byte b)
+    {
+        return b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (byte)'_' or (byte)'$';
+    }
+
+    private static bool IsAsciiKeyChar(byte b)
+    {
+        return b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'0' and <= (byte)'9')
+            or (byte)'_' or (byte)'-' or (byte)'$';
+    }
+
+    private static bool IsRepairedValueStart(ReadOnlySpan<byte> input, int index)
+    {
+        byte b = input[index];
+        if (b is (byte)'"' or (byte)'\'' or (byte)'{' or (byte)'[' or (byte)'-' or (byte)'_' or (byte)'$') {
+            return true;
+        }
+        if (b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'0' and <= (byte)'9')) {
+            return true;
+        }
+        // Non-ASCII text is quoted on both engines. NBSP is a gap; curly quotes are not a value.
+        return b >= 0x80 && !IsNbspAt(input, index) && !IsCurlyQuoteAt(input, index);
+    }
+
     private static bool IsUrlSchemeAt(ReadOnlySpan<byte> text, int valueStart, int slashIndex)
     {
         if (slashIndex <= valueStart || text[slashIndex - 1] != (byte)':') {
@@ -741,8 +830,16 @@ internal ref struct Utf8JsonRepairStateMachine
             return false;
         }
 
-        ReadOnlySpan<byte> scheme = text.Slice(valueStart, slashIndex - 1 - valueStart);
-        return UrlSchemes.IsKnown(scheme);
+        int schemeEnd = slashIndex - 1;
+        int schemeStart = schemeEnd;
+        while (schemeStart > valueStart && text[schemeStart - 1] is >= (byte)'a' and <= (byte)'z') {
+            schemeStart--;
+        }
+        if (schemeStart == schemeEnd) {
+            return false;
+        }
+
+        return UrlSchemes.IsKnown(text.Slice(schemeStart, schemeEnd - schemeStart));
     }
 
     // U+201C, U+201D, U+2018, U+2019. The leading byte alone is not enough: many other characters share E2.
