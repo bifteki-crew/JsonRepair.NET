@@ -15,10 +15,13 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v7
 
-      - name: Setup .NET 10 SDK
+      # SDK version lives in global.json. A floating 10.0.x install can land on a
+      # feature band the pin will not roll forward to, or leave a newer preinstalled
+      # SDK selected when the pin is absent.
+      - name: Setup .NET SDK
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
 
       - name: Verify Code Formatting (dotnet format)
         run: dotnet format --verify-no-changes --verbosity diagnostic
@@ -49,3 +52,56 @@ jobs:
         run: dotnet test --configuration Release --no-build --verbosity normal
 
       # Benchmarks run on demand only (see benchmarks.yml, workflow_dispatch) to keep push CI fast.
+
+  # Early signal for the next SDK. This does not gate merges: the library still
+  # targets net10.0, and build-and-test above is the required check. global.json
+  # pins SDK 10, so install that SDK for the net10.0 targeting pack and runtime,
+  # then point the CLI at the .NET 11 SDK. An environment variable cannot override
+  # the pin.
+  build-and-test-dotnet-11:
+    name: Build & Test (.NET 11 SDK)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Setup .NET SDK from global.json
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Setup .NET 11 SDK
+        id: dotnet11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+          dotnet-quality: ga
+
+      - name: Select the .NET 11 SDK
+        run: |
+          version="${{ steps.dotnet11.outputs.dotnet-version }}"
+          case "$version" in
+            11.*) ;;
+            *)
+              echo "::error::setup-dotnet did not report a .NET 11 SDK (got '${version:-<empty>}')"
+              exit 1
+              ;;
+          esac
+          printf '{\n  "sdk": {\n    "version": "%s",\n    "rollForward": "latestPatch",\n    "allowPrerelease": false\n  }\n}\n' "$version" > global.json
+          selected="$(dotnet --version)"
+          echo "Using SDK ${selected}"
+          case "$selected" in
+            11.*) ;;
+            *)
+              echo "::error::dotnet resolved SDK ${selected}, not .NET 11"
+              exit 1
+              ;;
+          esac
+
+      - name: Build Solution (Release)
+        run: dotnet build --configuration Release /p:TreatWarningsAsErrors=true
+
+      - name: Run Unit Tests
+        run: dotnet test --configuration Release --no-build --verbosity normal
