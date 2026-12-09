@@ -10,6 +10,20 @@ changes, each patch is bug fixes only. Pin an exact minor in production.
 
 ## [Unreleased]
 
+### Added
+
+- **Unquoted string values** are repaired on both the string and UTF-8 engines when
+  the value is inside an object or array. `{a: hello}` becomes `{"a":"hello"}`,
+  `{greeting: hello world}` becomes `{"greeting":"hello world"}`, and
+  `{a: TrueStuff}` becomes `{"a":"TrueStuff"}`. Keys are still quoted as identifiers.
+  `$` is an identifier character in keys, so `{$ref: 1}` becomes `{"$ref":1}` and
+  `{foo$: 1}` becomes `{"foo$":1}`. `true`, `false`, `null`, and the existing
+  Python/JS literals (`None`, `True`, `False`, `undefined`, `NaN`) stay literals
+  when a real token boundary follows them (`null@example.com` is a string, not
+  `null`). Whitespace-split numbers such as `8 67` still throw. Root prose such as
+  `I cannot help with that.` is not quoted and still throws. Measured josdejong
+  corpus parity on the string engine is **215/427** (was 191/427).
+
 ### Security
 
 - Removed the `Microsoft.SourceLink.GitHub` package reference, which pulled
@@ -25,6 +39,29 @@ changes, each patch is bug fixes only. Pin an exact minor in production.
 
 ### Changed
 
+- Unquoted values inside an object or array now keep `/` and `+`. `{file: src/app.cs}`
+  becomes `{"file":"src/app.cs"}`, `{path: a/b}` becomes `{"path":"a/b"}`, and
+  `{lang: C++}` becomes `{"lang":"C++"}`. `//` and `/*` still start a comment at a
+  token boundary, including after a number, and a comment is itself a boundary so
+  `n/*x*/ull` is not repaired to `null`. A carriage return ends an unquoted value
+  the same way a line feed does. Non-ASCII digits such as `١` are text, not JSON
+  numbers, on both engines. Corpus parity stays **215/427**.
+- A comment between numbers is a separator, so `1/*x*/2` throws instead of becoming
+  `12`, while `[1/*x*/2]` stays `[1, 2]`. `//` and `/*` end a literal (`[true/*x*/]`
+  stays `[true]`); a single `/` does not (`[true/x]` is a string). An object key may
+  mix ASCII digits with other decimal digits (`{1١:1}`). An apostrophe inside a URL
+  stays in the URL (`https://example.com/O'Reilly`).
+- A comment or whitespace before `.` or `+` no longer glues number fragments together, so
+  `1/*x*/.2` and `1e/*x*/+2` throw instead of becoming `1.2` and `1e+2`, on both engines
+  and with `InsertMissingCommas` on or off. Numeric object keys accept supplementary-plane
+  decimal digits on the string engine as well as the UTF-8 engine (`{1𝟙:1}` is `{"1𝟙":1}`). A key
+  that starts with a non-ASCII digit keeps a numeric shape on both engines (`{١.٢:1}` is
+  `{"١.٢":1}`, `{١e+٢:1}` is `{"١e+٢":1}`) and still reads as an identifier (`{١a:1}`).
+- Inputs that used to throw now repair when the unquoted text is a value inside an
+  object or array. `{a: hello}` becomes `{"a":"hello"}` and `{a: TrueStuff}` becomes
+  `{"a":"TrueStuff"}`. The same text at the root, such as `I cannot help with that.`,
+  still throws. `$` in an object key is kept as part of the key (`{$ref: 1}`,
+  `{foo$: 1}`).
 - **Replaced FluentAssertions with [AwesomeAssertions](https://github.com/AwesomeAssertions/AwesomeAssertions)
   9.6.0 (Apache-2.0).** FluentAssertions changed licence at 8.0 to the Xceed Community License,
   which permits non-commercial use only and requires a paid commercial licence otherwise. An
