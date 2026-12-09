@@ -39,6 +39,17 @@ changes, each patch is bug fixes only. Pin an exact minor in production.
 
 ### Changed
 
+- The string engine no longer builds its output in a `StringBuilder`. Scratch
+  characters are rented from `ArrayPool<char>`, and the repaired text is checked
+  with the UTF-8 reader instead of `JsonDocument`, then copied into the result
+  string once. Behaviour is unchanged. On the unquoted-value benchmark (3,811
+  chars in, 4,171 chars out) BenchmarkDotNet `[MemoryDiagnoser]` reports
+  **8,368 B/op** once the array pool is warm, down from **23,960 B/op**. 8,368 B is
+  the result string (4,171 UTF-16 chars plus the string object). The first call on
+  a thread, and any later pool miss, also allocates the rented scratch arrays.
+  The UTF-8 engine stays at 0 B.
+  The same repair on the small, medium, and large payloads allocates 160 B,
+  5,432 B, and 269,608 B. Corpus parity stays **215/427**.
 - Unquoted values inside an object or array now keep `/` and `+`. `{file: src/app.cs}`
   becomes `{"file":"src/app.cs"}`, `{path: a/b}` becomes `{"path":"a/b"}`, and
   `{lang: C++}` becomes `{"lang":"C++"}`. `//` and `/*` still start a comment at a
