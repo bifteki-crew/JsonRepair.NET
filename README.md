@@ -24,7 +24,7 @@ LLMs (OpenAI, DeepSeek, Anthropic, Ollama) frequently produce "burnt" or broken 
 - ❌ **Trailing Commas**: `[1, 2, 3,]`
 - ❌ **Unclosed Truncated JSON**: `{"items": [1, 2`
 
-`JsonRepair.NET` uses a single-pass `ref struct` state machine to repair all these syntax errors. The UTF-8 `ReadOnlySpan<byte>` engine writes into an `IBufferWriter<byte>` you own with **zero heap allocations**, at any payload size; the `string` API uses pooled buffers and allocates in proportion to the input.
+`JsonRepair.NET` uses a single-pass `ref struct` state machine to repair all these syntax errors. The UTF-8 `ReadOnlySpan<byte>` engine writes into an `IBufferWriter<byte>` you own with **zero heap allocations**, at any payload size. The `string` API rents its scratch buffer and allocates only the string it returns.
 
 ---
 
@@ -128,10 +128,10 @@ Measured with **BenchmarkDotNet** `v0.15.8` and `[MemoryDiagnoser]` on a GitHub-
 
 | Payload | Latency | Throughput | Allocated |
 | :--- | ---: | ---: | ---: |
-| Small (83 B) | 1.05 µs | ~954,000 ops/sec | 896 B |
-| Medium (2.9 KB) | 33.4 µs | ~29,900 ops/sec | 23.0 KB |
-| Large (136 KB) | 1.20 ms | ~830 ops/sec | 1.05 MB |
-| Small, via `TryParse` | 1.51 µs | ~664,000 ops/sec | 1,400 B |
+| Small (83 B) | 1.05 µs | ~954,000 ops/sec | 160 B |
+| Medium (2.9 KB) | 33.4 µs | ~29,900 ops/sec | 5,432 B |
+| Large (136 KB) | 1.20 ms | ~830 ops/sec | 269,608 B |
+| Small, via `TryParse` | 1.51 µs | ~664,000 ops/sec | 664 B |
 
 ### UTF-8 API — `Repair(ReadOnlySpan<byte>, IBufferWriter<byte>)`
 
@@ -145,8 +145,11 @@ Writing into a caller-owned buffer that is reused between calls:
 
 **Zero bytes, at every payload size.** The staging buffer that lets the engine validate output
 before any of it reaches your writer is pooled and reused per thread, and its backing array returns
-to `ArrayPool<byte>.Shared` after each call. The `string` API cannot match this: it must materialise
-a result string, so it allocates in proportion to its input.
+to `ArrayPool<byte>.Shared` after each call. The `string` API cannot match that: it has to return a
+string, and that string is the allocation. Latency columns above are the GitHub-hosted run; the
+allocation column was remeasured after the string engine stopped copying through `StringBuilder`
+(the counts do not depend on the machine). On the unquoted-value payload — 3,811 chars in, 4,171
+chars out — BenchmarkDotNet reports **8,368 B**, down from 23,960 B, which is the result string.
 
 <details>
 <summary>Cross-checked on Apple Silicon (M5 Pro, Arm64)</summary>

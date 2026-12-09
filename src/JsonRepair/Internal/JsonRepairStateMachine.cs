@@ -8,306 +8,312 @@ internal ref struct JsonRepairStateMachine
 {
     private readonly ReadOnlySpan<char> _input;
     private readonly JsonRepairOptions _options;
-    private readonly StringBuilder _sb;
+    // Not readonly: a readonly ref-struct field would copy on mutate, and the length would stay 0.
+    private PooledCharBuffer _sb;
     private CharStack _structureStack;
 
     public JsonRepairStateMachine(ReadOnlySpan<char> input, JsonRepairOptions options, Span<char> stackBuffer)
     {
         _input = input;
         _options = options;
-        _sb = new StringBuilder(input.Length + 32);
+        // input+32 was one chunk short of the unquoted-value output, so every call allocated the
+        // discarded chunk, the grown chunk, and the result string (~24 KB for a ~4 KB string).
+        // Twice the input fits quoting without a growth copy; Grow still rents if a repair expands more.
+        _sb = new PooledCharBuffer(input.Length * 2 + 64);
         _structureStack = new CharStack(stackBuffer);
     }
 
-    public string Repair()
-    {
-        try {
-            int index = 0;
-            bool inString = false;
-            char currentQuote = '\0';
-            bool expectedValue = false;
-            // A skipped comment is a token boundary. Keeping this set stops "n/*x*/ull" fusing into null.
-            bool separatorPending = false;
+    public readonly ReadOnlySpan<char> WrittenSpan => _sb.WrittenSpan;
 
-            // Skip leading noise until first JSON token ({, [, ", ', number, or literal)
-            int start = FindFirstJsonToken(_input);
-            if (start > 0 && start < _input.Length) {
-                index = start;
+    public void Release()
+    {
+        _structureStack.Release();
+        _sb.Release();
+    }
+
+    public void Repair()
+    {
+        int index = 0;
+        bool inString = false;
+        char currentQuote = '\0';
+        bool expectedValue = false;
+        // A skipped comment is a token boundary. Keeping this set stops "n/*x*/ull" fusing into null.
+        bool separatorPending = false;
+
+        // Skip leading noise until first JSON token ({, [, ", ', number, or literal)
+        int start = FindFirstJsonToken(_input);
+        if (start > 0 && start < _input.Length) {
+            index = start;
+        }
+
+        while (index < _input.Length) {
+            char c = _input[index];
+
+            if (inString) {
+                if (c == currentQuote && !IsEscaped(_input, index)) {
+                    _sb.Append(currentQuote == '\'' ? '"' : currentQuote);
+                    inString = false;
+                    currentQuote = '\0';
+                    expectedValue = false;
+                }
+                else if (c < 32) {
+                    switch (c) {
+                        case '\n': _sb.Append("\\n"); break;
+                        case '\r': _sb.Append("\\r"); break;
+                        case '\t': _sb.Append("\\t"); break;
+                        case '\b': _sb.Append("\\b"); break;
+                        case '\f': _sb.Append("\\f"); break;
+                        default: _sb.AppendUnicodeEscape(c); break;
+                    }
+                }
+                else if (c == '"' && currentQuote == '\'') {
+                    _sb.Append("\\\"");
+                }
+                else {
+                    _sb.Append(c);
+                }
+                index++;
+                continue;
             }
 
-            while (index < _input.Length) {
-                char c = _input[index];
+            if (char.IsWhiteSpace(c)) {
+                // Collapse consecutive whitespace outside strings to a single space unless after '{', '[', ':', or ','
+                if (_sb.Length > 0 && !char.IsWhiteSpace(_sb[^1]) && _sb[^1] is not '{' and not '[' and not ':' and not ',') {
+                    _sb.Append(' ');
+                }
+                index++;
+                continue;
+            }
 
-                if (inString) {
-                    if (c == currentQuote && !IsEscaped(_input, index)) {
-                        _sb.Append(currentQuote == '\'' ? '"' : currentQuote);
-                        inString = false;
-                        currentQuote = '\0';
-                        expectedValue = false;
+            // Strip single-line (//) and multi-line (/* */) comments in the scan, matching the
+            // UTF-8 engine. The newline after // stays in the input. A later // inside a URL is
+            // consumed by the value scan, not by this strip. The comment itself is a boundary,
+            // so the next raw token cannot fuse with the previous one.
+            if (c == '/' && _options.StripComments) {
+                char next = index + 1 < _input.Length ? _input[index + 1] : '\0';
+                if (next == '/') {
+                    index += 2;
+                    while (index < _input.Length && _input[index] is not '\n' and not '\r') {
+                        index++;
                     }
-                    else if (c < 32) {
-                        switch (c) {
-                            case '\n': _sb.Append("\\n"); break;
-                            case '\r': _sb.Append("\\r"); break;
-                            case '\t': _sb.Append("\\t"); break;
-                            case '\b': _sb.Append("\\b"); break;
-                            case '\f': _sb.Append("\\f"); break;
-                            default: _sb.Append($"\\u{(int)c:x4}"); break;
-                        }
+                    separatorPending = true;
+                    continue;
+                }
+                if (next == '*') {
+                    index += 2;
+                    while (index + 1 < _input.Length && !(_input[index] == '*' && _input[index + 1] == '/')) {
+                        index++;
                     }
-                    else if (c == '"' && currentQuote == '\'') {
-                        _sb.Append("\\\"");
+                    if (index + 1 < _input.Length && _input[index] == '*' && _input[index + 1] == '/') {
+                        index += 2;
                     }
                     else {
-                        _sb.Append(c);
+                        index = _input.Length;
                     }
-                    index++;
+                    separatorPending = true;
                     continue;
                 }
+            }
 
-                if (char.IsWhiteSpace(c)) {
-                    // Collapse consecutive whitespace outside strings to a single space unless after '{', '[', ':', or ','
-                    if (_sb.Length > 0 && !char.IsWhiteSpace(_sb[^1]) && _sb[^1] is not '{' and not '[' and not ':' and not ',') {
-                        _sb.Append(' ');
-                    }
-                    index++;
-                    continue;
+            bool separated = separatorPending;
+            separatorPending = false;
+
+            if (c is '"' or '\'') {
+                if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
+                    EnsureCommaIfMissing();
+                }
+                inString = true;
+                currentQuote = c;
+                _sb.Append(c == '\'' ? '"' : c);
+                index++;
+                continue;
+            }
+
+            if (c == '{' || c == '[') {
+                if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
+                    EnsureCommaIfMissing();
+                }
+                _structureStack.Push(c);
+                _sb.Append(c);
+                expectedValue = false;
+                index++;
+                continue;
+            }
+
+            if (c == '}' || c == ']') {
+                // Strip trailing comma if present
+                if (_options.StripTrailingCommas) {
+                    TrimTrailingComma(ref _sb);
                 }
 
-                // Strip single-line (//) and multi-line (/* */) comments in the scan, matching the
-                // UTF-8 engine. The newline after // stays in the input. A later // inside a URL is
-                // consumed by the value scan, not by this strip. The comment itself is a boundary,
-                // so the next raw token cannot fuse with the previous one.
-                if (c == '/' && _options.StripComments) {
-                    char next = index + 1 < _input.Length ? _input[index + 1] : '\0';
-                    if (next == '/') {
-                        index += 2;
-                        while (index < _input.Length && _input[index] is not '\n' and not '\r') {
-                            index++;
-                        }
-                        separatorPending = true;
-                        continue;
-                    }
-                    if (next == '*') {
-                        index += 2;
-                        while (index + 1 < _input.Length && !(_input[index] == '*' && _input[index + 1] == '/')) {
-                            index++;
-                        }
-                        if (index + 1 < _input.Length && _input[index] == '*' && _input[index + 1] == '/') {
-                            index += 2;
-                        }
-                        else {
-                            index = _input.Length;
-                        }
-                        separatorPending = true;
-                        continue;
+                char closeChar = c;
+                if (_structureStack.Count > 0) {
+                    char open = _structureStack.Pop();
+                    char matching = open == '{' ? '}' : ']';
+                    if (matching != c) {
+                        // Repair mismatched closing bracket by emitting the one matching the open bracket
+                        closeChar = matching;
                     }
                 }
 
-                bool separated = separatorPending;
-                separatorPending = false;
+                _sb.Append(closeChar);
+                expectedValue = false;
+                index++;
 
-                if (c is '"' or '\'') {
+                // Check if we reached the root closing brace
+                if (_structureStack.Count == 0) {
+                    break;
+                }
+                continue;
+            }
+
+            if (c == ':') {
+                _sb.Append(':');
+                expectedValue = true;
+                index++;
+                continue;
+            }
+
+            if (c == ',') {
+                _sb.Append(',');
+                expectedValue = false;
+                index++;
+                continue;
+            }
+
+            // Object key position: inside '{' and not after ':' — literals there are keys and must be quoted, not converted.
+            // Unquoted text is quoted only inside an object or array. Root prose stays prose and fails validation.
+            bool inKeyPosition = _structureStack.Count > 0 && _structureStack.Peek() == '{' && !expectedValue;
+            bool quoteAsValue = !inKeyPosition && _structureStack.Count > 0;
+
+            // Check for non-standard literals (None, True, False, undefined, NaN)
+            if (_options.ConvertNonStandardLiterals && !inKeyPosition && TryMatchLiteral(_input, index, out string? repairedLiteral, out int literalLen)) {
+                if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
+                    EnsureCommaIfMissing();
+                }
+                _sb.Append(repairedLiteral);
+                index += literalLen;
+                expectedValue = false;
+                continue;
+            }
+
+            // true/false/null stay literals. The word boundary keeps "trueble" a string.
+            if (!inKeyPosition && TryMatchStandardLiteral(_input, index, out string? standardLiteral, out int standardLen)) {
+                if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
+                    EnsureCommaIfMissing();
+                }
+                _sb.Append(standardLiteral);
+                index += standardLen;
+                expectedValue = false;
+                continue;
+            }
+
+            // A key may mix ASCII digits with Nd digits ({1١:1}). Values stay ASCII-only numbers.
+            if (inKeyPosition && (IsAsciiDigit(c) || c == '-')) {
+                int keyLen = GetNumericKeyLength(_input, index);
+                if (keyLen > 0) {
                     if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
                         EnsureCommaIfMissing();
                     }
-                    inString = true;
-                    currentQuote = c;
-                    _sb.Append(c == '\'' ? '"' : c);
-                    index++;
-                    continue;
-                }
-
-                if (c == '{' || c == '[') {
-                    if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
-                        EnsureCommaIfMissing();
-                    }
-                    _structureStack.Push(c);
-                    _sb.Append(c);
-                    expectedValue = false;
-                    index++;
-                    continue;
-                }
-
-                if (c == '}' || c == ']') {
-                    // Strip trailing comma if present
-                    if (_options.StripTrailingCommas) {
-                        TrimTrailingComma(_sb);
-                    }
-
-                    char closeChar = c;
-                    if (_structureStack.Count > 0) {
-                        char open = _structureStack.Pop();
-                        char matching = open == '{' ? '}' : ']';
-                        if (matching != c) {
-                            // Repair mismatched closing bracket by emitting the one matching the open bracket
-                            closeChar = matching;
-                        }
-                    }
-
-                    _sb.Append(closeChar);
-                    expectedValue = false;
-                    index++;
-
-                    // Check if we reached the root closing brace
-                    if (_structureStack.Count == 0) {
-                        break;
-                    }
-                    continue;
-                }
-
-                if (c == ':') {
-                    _sb.Append(':');
-                    expectedValue = true;
-                    index++;
-                    continue;
-                }
-
-                if (c == ',') {
-                    _sb.Append(',');
-                    expectedValue = false;
-                    index++;
-                    continue;
-                }
-
-                // Object key position: inside '{' and not after ':' — literals there are keys and must be quoted, not converted.
-                // Unquoted text is quoted only inside an object or array. Root prose stays prose and fails validation.
-                bool inKeyPosition = _structureStack.Count > 0 && _structureStack.Peek() == '{' && !expectedValue;
-                bool quoteAsValue = !inKeyPosition && _structureStack.Count > 0;
-
-                // Check for non-standard literals (None, True, False, undefined, NaN)
-                if (_options.ConvertNonStandardLiterals && !inKeyPosition && TryMatchLiteral(_input, index, out string? repairedLiteral, out int literalLen)) {
-                    if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
-                        EnsureCommaIfMissing();
-                    }
-                    _sb.Append(repairedLiteral);
-                    index += literalLen;
-                    expectedValue = false;
-                    continue;
-                }
-
-                // true/false/null stay literals. The word boundary keeps "trueble" a string.
-                if (!inKeyPosition && TryMatchStandardLiteral(_input, index, out string? standardLiteral, out int standardLen)) {
-                    if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
-                        EnsureCommaIfMissing();
-                    }
-                    _sb.Append(standardLiteral);
-                    index += standardLen;
-                    expectedValue = false;
-                    continue;
-                }
-
-                // A key may mix ASCII digits with Nd digits ({1١:1}). Values stay ASCII-only numbers.
-                if (inKeyPosition && (IsAsciiDigit(c) || c == '-')) {
-                    int keyLen = GetNumericKeyLength(_input, index);
-                    if (keyLen > 0) {
-                        if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
-                            EnsureCommaIfMissing();
-                        }
-                        ReadOnlySpan<char> keySpan = _input.Slice(index, keyLen);
-                        if (_options.QuoteUnquotedKeys) {
-                            _sb.Append('"');
-                            _sb.Append(keySpan);
-                            _sb.Append('"');
-                        }
-                        else {
-                            _sb.Append(keySpan);
-                        }
-                        index += keyLen;
-                        continue;
-                    }
-                }
-
-                // JSON number values are ASCII digits only. U+0661 and other Nd digits are text.
-                if (!inKeyPosition && (IsAsciiDigit(c) || c == '-')) {
-                    int len = GetNumberLength(_input, index);
-                    // A digit run glued to more value text (a date, a UUID) is an unquoted string.
-                    // A pure number token, even an invalid one such as "2." or "0789", is left as a
-                    // number: repairing those is number normalization, a separate repair.
-                    if (len > 0 && !(quoteAsValue && ContinuesUnquotedValue(_input, index + len))) {
-                        if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
-                            EnsureCommaIfMissing();
-                        }
-                        // A comment between root numbers must not glue them ("1/*x*/2" is not 12).
-                        // Inside a container the comma above already separates them.
-                        if (separated && _sb.Length > 0 && IsNumberFusionChar(_sb[^1])) {
-                            _sb.Append(' ');
-                        }
-                        _sb.Append(_input.Slice(index, len));
-                        expectedValue = false;
-                        index += len;
-                        continue;
-                    }
-                }
-
-                // Unquoted object keys stay identifiers (letters, ASCII or Nd digits, '_', '-', '$').
-                if (inKeyPosition && (char.IsLetter(c) || IsUnicodeDigit(c) || c is '_' or '$')) {
-                    if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
-                        EnsureCommaIfMissing();
-                    }
-                    int len = GetIdentifierLength(_input, index);
-                    // An Nd-leading key may be numeric-shaped ("١.٢", "١e+٢") or an identifier ("١a").
-                    // The longer reading wins, so neither shape is cut off at '.', '+' or a letter.
-                    if (IsUnicodeDigit(c)) {
-                        len = Math.Max(len, GetNumericKeyLength(_input, index));
-                    }
-                    ReadOnlySpan<char> identifier = _input.Slice(index, len);
-
+                    ReadOnlySpan<char> keySpan = _input.Slice(index, keyLen);
                     if (_options.QuoteUnquotedKeys) {
                         _sb.Append('"');
-                        _sb.Append(identifier);
+                        _sb.Append(keySpan);
                         _sb.Append('"');
                     }
                     else {
-                        _sb.Append(identifier);
+                        _sb.Append(keySpan);
                     }
+                    index += keyLen;
+                    continue;
+                }
+            }
 
+            // JSON number values are ASCII digits only. U+0661 and other Nd digits are text.
+            if (!inKeyPosition && (IsAsciiDigit(c) || c == '-')) {
+                int len = GetNumberLength(_input, index);
+                // A digit run glued to more value text (a date, a UUID) is an unquoted string.
+                // A pure number token, even an invalid one such as "2." or "0789", is left as a
+                // number: repairing those is number normalization, a separate repair.
+                if (len > 0 && !(quoteAsValue && ContinuesUnquotedValue(_input, index + len))) {
+                    if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
+                        EnsureCommaIfMissing();
+                    }
+                    // A comment between root numbers must not glue them ("1/*x*/2" is not 12).
+                    // Inside a container the comma above already separates them.
+                    if (separated && _sb.Length > 0 && IsNumberFusionChar(_sb[^1])) {
+                        _sb.Append(' ');
+                    }
+                    _sb.Append(_input.Slice(index, len));
+                    expectedValue = false;
                     index += len;
                     continue;
                 }
+            }
 
-                // Unquoted string values inside an object or array: {a: hello world}, [a, b], https://...
-                if (quoteAsValue && (IsUnquotedValueStart(c) || IsAsciiDigit(c) || c == '-')) {
-                    int len = ScanUnquotedValueLength(_input, index);
-                    if (len > 0) {
-                        if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
-                            EnsureCommaIfMissing();
-                        }
-                        AppendQuoted(_input.Slice(index, len));
-                        expectedValue = false;
-                        index += len;
-                        continue;
+            // Unquoted object keys stay identifiers (letters, ASCII or Nd digits, '_', '-', '$').
+            if (inKeyPosition && (char.IsLetter(c) || IsUnicodeDigit(c) || c is '_' or '$')) {
+                if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
+                    EnsureCommaIfMissing();
+                }
+                int len = GetIdentifierLength(_input, index);
+                // An Nd-leading key may be numeric-shaped ("١.٢", "١e+٢") or an identifier ("١a").
+                // The longer reading wins, so neither shape is cut off at '.', '+' or a letter.
+                if (IsUnicodeDigit(c)) {
+                    len = Math.Max(len, GetNumericKeyLength(_input, index));
+                }
+                ReadOnlySpan<char> identifier = _input.Slice(index, len);
+
+                if (_options.QuoteUnquotedKeys) {
+                    _sb.Append('"');
+                    _sb.Append(identifier);
+                    _sb.Append('"');
+                }
+                else {
+                    _sb.Append(identifier);
+                }
+
+                index += len;
+                continue;
+            }
+
+            // Unquoted string values inside an object or array: {a: hello world}, [a, b], https://...
+            if (quoteAsValue && (IsUnquotedValueStart(c) || IsAsciiDigit(c) || c == '-')) {
+                int len = ScanUnquotedValueLength(_input, index);
+                if (len > 0) {
+                    if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
+                        EnsureCommaIfMissing();
                     }
-                }
-
-                // A comment between raw tokens keeps them apart. "n/*x*/ull" must not become null,
-                // and '.' or '+' must not glue numbers across it ("1/*x*/.2" is not 1.2).
-                if (separated && _sb.Length > 0 && NeedsTokenSeparator(_sb[^1], c)) {
-                    _sb.Append(' ');
-                }
-                _sb.Append(c);
-                index++;
-            }
-
-            // Auto-close unclosed strings
-            if (inString && _options.AutoCloseStructures) {
-                _sb.Append(currentQuote == '\'' ? '"' : currentQuote);
-            }
-
-            // Auto-close unclosed objects/arrays
-            if (_options.AutoCloseStructures) {
-                while (_structureStack.Count > 0) {
-                    char open = _structureStack.Pop();
-                    TrimTrailingComma(_sb);
-                    _sb.Append(open == '{' ? '}' : ']');
+                    AppendQuoted(_input.Slice(index, len));
+                    expectedValue = false;
+                    index += len;
+                    continue;
                 }
             }
 
-            return _sb.ToString();
+            // A comment between raw tokens keeps them apart. "n/*x*/ull" must not become null,
+            // and '.' or '+' must not glue numbers across it ("1/*x*/.2" is not 1.2).
+            if (separated && _sb.Length > 0 && NeedsTokenSeparator(_sb[^1], c)) {
+                _sb.Append(' ');
+            }
+            _sb.Append(c);
+            index++;
         }
-        finally {
-            _structureStack.Release();
+
+        // Auto-close unclosed strings
+        if (inString && _options.AutoCloseStructures) {
+            _sb.Append(currentQuote == '\'' ? '"' : currentQuote);
         }
+
+        // Auto-close unclosed objects/arrays
+        if (_options.AutoCloseStructures) {
+            while (_structureStack.Count > 0) {
+                char open = _structureStack.Pop();
+                TrimTrailingComma(ref _sb);
+                _sb.Append(open == '{' ? '}' : ']');
+            }
+        }
+
     }
 
     /// <summary>
@@ -421,7 +427,7 @@ internal ref struct JsonRepairStateMachine
         }
     }
 
-    private static void TrimTrailingComma(StringBuilder sb)
+    private static void TrimTrailingComma(ref PooledCharBuffer sb)
     {
         int i = sb.Length - 1;
         while (i >= 0 && char.IsWhiteSpace(sb[i])) {
@@ -733,7 +739,7 @@ internal ref struct JsonRepairStateMachine
                 case '\t': _sb.Append("\\t"); break;
                 default:
                     if (c < 32) {
-                        _sb.Append($"\\u{(int)c:x4}");
+                        _sb.AppendUnicodeEscape(c);
                     }
                     else {
                         _sb.Append(c);
