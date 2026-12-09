@@ -242,12 +242,12 @@ public class Utf8StreamingTests
 
     private sealed class BufferSegment : ReadOnlySequenceSegment<byte>
     {
-        public BufferSegment(Memory<byte> memory)
+        public BufferSegment(ReadOnlyMemory<byte> memory)
         {
             Memory = memory;
         }
 
-        public BufferSegment Append(Memory<byte> memory)
+        public BufferSegment Append(ReadOnlyMemory<byte> memory)
         {
             var nextSegment = new BufferSegment(memory) {
                 RunningIndex = this.RunningIndex + this.Memory.Length
