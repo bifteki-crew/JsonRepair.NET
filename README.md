@@ -24,7 +24,7 @@ LLMs (OpenAI, DeepSeek, Anthropic, Ollama) frequently produce "burnt" or broken 
 - ❌ **Trailing Commas**: `[1, 2, 3,]`
 - ❌ **Unclosed Truncated JSON**: `{"items": [1, 2`
 
-`JsonRepair.NET` uses a single-pass `ref struct` state machine to repair all these syntax errors. The UTF-8 `ReadOnlySpan<byte>` engine writes into an `IBufferWriter<byte>` you own with **zero heap allocations**, at any payload size. The `string` API rents its scratch buffer and allocates only the string it returns.
+`JsonRepair.NET` uses a single-pass `ref struct` state machine to repair all these syntax errors. The UTF-8 `ReadOnlySpan<byte>` engine writes into an `IBufferWriter<byte>` you own with **zero heap allocations**, at any payload size. The `string` API rents scratch arrays from the shared pool. With that pool already warm, the only allocation is the string it returns. The first call on a thread, and any later pool miss, also allocates those scratch arrays.
 
 ---
 
@@ -145,11 +145,12 @@ Writing into a caller-owned buffer that is reused between calls:
 
 **Zero bytes, at every payload size.** The staging buffer that lets the engine validate output
 before any of it reaches your writer is pooled and reused per thread, and its backing array returns
-to `ArrayPool<byte>.Shared` after each call. The `string` API cannot match that: it has to return a
-string, and that string is the allocation. Latency columns above are the GitHub-hosted run; the
+to `ArrayPool<byte>.Shared` after each call. The `string` API has to return a string. On a warm
+pool that string is the whole allocation. Latency columns above are the GitHub-hosted run; the
 allocation column was remeasured after the string engine stopped copying through `StringBuilder`
 (the counts do not depend on the machine). On the unquoted-value payload — 3,811 chars in, 4,171
-chars out — BenchmarkDotNet reports **8,368 B**, down from 23,960 B, which is the result string.
+chars out — BenchmarkDotNet reports **8,368 B** once the pool is warm, down from 23,960 B. That
+8,368 B is the result string. A cold pool also rents the scratch char and UTF-8 buffers.
 
 <details>
 <summary>Cross-checked on Apple Silicon (M5 Pro, Arm64)</summary>

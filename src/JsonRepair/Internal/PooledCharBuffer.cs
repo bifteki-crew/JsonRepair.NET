@@ -8,7 +8,8 @@ namespace JsonRepair.Internal;
 /// The string engine used to build its output in a <see cref="System.Text.StringBuilder"/>.
 /// That builder allocates its chunk array, allocates again when the chunk is too small, and
 /// <c>ToString</c> allocates the result without taking the chunk. Renting one array and copying
-/// out a single string leaves the result string as the steady-state allocation.
+/// out a single string leaves the result string as the allocation once the pool is warm.
+/// The first rent on a thread, and a later pool miss, allocates the scratch array too.
 /// </summary>
 internal ref struct PooledCharBuffer
 {
