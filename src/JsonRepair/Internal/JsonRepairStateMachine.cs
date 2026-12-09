@@ -268,7 +268,10 @@ internal ref struct JsonRepairStateMachine
 
                 // Unquoted string values inside an object or array: {a: hello world}, [a, b], https://...
                 if (quoteAsValue && (IsUnquotedValueStart(c) || IsAsciiDigit(c) || c == '-')) {
-                    int len = ScanUnquotedValueLength(_input, index);
+                    // Only an object value can be followed by another key. A missing comma is
+                    // "b c:" when InsertMissingCommas is on; with it off the value stays one string.
+                    bool stopAtNextKey = _options.InsertMissingCommas && _structureStack.Peek() == '{';
+                    int len = ScanUnquotedValueLength(_input, index, stopAtNextKey);
                     if (len > 0) {
                         if (!expectedValue && _structureStack.Count > 0 && _options.InsertMissingCommas) {
                             EnsureCommaIfMissing();
@@ -613,8 +616,9 @@ internal ref struct JsonRepairStateMachine
     }
 
     // ',' '[' ']' '{' '}' CR LF quotes and curly quotes end an unquoted value.
-    // '/' and '+' continue a value once it has started (paths, C++). ':' does not end one either:
-    // colons belong inside values ("hello: world", URLs, dates) and only terminate keys.
+    // '/' and '+' continue a value once it has started (paths, C++). ':' does not end one by itself:
+    // colons belong inside values ("hello: world", URLs, times like 12:30) and only terminate keys.
+    // A later "key:" after whitespace is a missing comma and ends the value early (see ScanUnquotedValueLength).
     // Curly quotes (U+201C/U+201D/U+2018/U+2019) end a value; converting them is a later repair.
     // CR ends a value the same way LF does, so a bare CR cannot glue two values together.
     private static bool IsUnquotedValueStop(char c)
@@ -663,10 +667,13 @@ internal ref struct JsonRepairStateMachine
         return !IsUnquotedValueStop(c);
     }
 
-    private static int ScanUnquotedValueLength(ReadOnlySpan<char> input, int start)
+    private static int ScanUnquotedValueLength(ReadOnlySpan<char> input, int start, bool stopAtNextKey)
     {
         int i = start;
         bool inUrl = false;
+        // Split only while the value so far is one identifier. A kept gap or any other character
+        // ("done.", "the error", a URL) means later "key:" text is prose, not a missing comma.
+        bool singleToken = true;
         while (i < input.Length) {
             char c = input[i];
             if (!inUrl) {
@@ -674,17 +681,39 @@ internal ref struct JsonRepairStateMachine
                     break;
                 }
 
-                // // and /* start a comment only at a token boundary. scheme:// enters the URL.
+                // // and /* start a comment only at a token boundary. scheme:// enters the URL,
+                // including when the scheme follows other words ("see https://...").
                 if (c == '/' && i + 1 < input.Length && input[i + 1] is '/' or '*') {
                     if (input[i + 1] == '/' && IsUrlSchemeAt(input, start, i)) {
                         inUrl = true;
+                        singleToken = false;
                         i += 2;
                         continue;
                     }
                     break;
                 }
+
+                // One lookahead per gap. Checking every space rescans the rest of the run.
+                if (stopAtNextKey && IsKeyGap(c)) {
+                    if (singleToken && LooksLikeNextKey(input, i)) {
+                        break;
+                    }
+                    singleToken = false;
+                    i = SkipKeyGap(input, i);
+                    continue;
+                }
+
+                if (singleToken && !IsSingleTokenChar(c, atStart: i == start)) {
+                    singleToken = false;
+                }
             }
             else if (!IsUrlChar(c)) {
+                // A space ends the URL, not the value ("see https://example.com today").
+                // Reprocess it so a later "key:" can still split and other prose stays.
+                if (IsKeyGap(c)) {
+                    inUrl = false;
+                    continue;
+                }
                 // Apostrophes are URL characters, so they must not use the general value stop.
                 break;
             }
@@ -699,6 +728,78 @@ internal ref struct JsonRepairStateMachine
         return i - start;
     }
 
+    // Whitespace, then an ASCII key, then ':', then a value: the next object member, not more of this string.
+    // A known scheme glued to its colon stays in the value ("mailto:user", "https://...", "file:readme").
+    // "file: readme" has a space after the colon, so "file" is a key. Digits are not keys, so "12:30" stays.
+    private static bool LooksLikeNextKey(ReadOnlySpan<char> input, int index)
+    {
+        int j = SkipKeyGap(input, index);
+        if ((uint)j >= (uint)input.Length || !IsAsciiKeyStart(input[j])) {
+            return false;
+        }
+
+        int nameStart = j;
+        j++;
+        while ((uint)j < (uint)input.Length && IsAsciiKeyChar(input[j])) {
+            j++;
+        }
+
+        ReadOnlySpan<char> name = input.Slice(nameStart, j - nameStart);
+        int nameEnd = j;
+        j = SkipKeyGap(input, nameEnd);
+        if ((uint)j >= (uint)input.Length || input[j] != ':') {
+            return false;
+        }
+
+        int afterColon = j + 1;
+        if (j == nameEnd && (uint)afterColon < (uint)input.Length && UrlSchemes.IsKnown(name) && IsUrlChar(input[afterColon])) {
+            return false;
+        }
+
+        j = SkipKeyGap(input, afterColon);
+        return (uint)j < (uint)input.Length && IsRepairedValueStart(input[j]);
+    }
+
+    private static bool IsKeyGap(char c)
+    {
+        return c is ' ' or '\t' or '\u00A0';
+    }
+
+    private static int SkipKeyGap(ReadOnlySpan<char> input, int index)
+    {
+        while ((uint)index < (uint)input.Length && IsKeyGap(input[index])) {
+            index++;
+        }
+        return index;
+    }
+
+    private static bool IsSingleTokenChar(char c, bool atStart)
+    {
+        return atStart ? IsAsciiKeyStart(c) : IsAsciiKeyChar(c);
+    }
+
+    private static bool IsAsciiKeyStart(char c)
+    {
+        return c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or '_' or '$';
+    }
+
+    private static bool IsAsciiKeyChar(char c)
+    {
+        return c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '_' or '-' or '$';
+    }
+
+    private static bool IsRepairedValueStart(char c)
+    {
+        if (c is '"' or '\'' or '{' or '[' or '-' or '_' or '$') {
+            return true;
+        }
+        if (c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9')) {
+            return true;
+        }
+        // Non-ASCII text is quoted on both engines. Curly quotes are not a value.
+        return c >= (char)128 && c is not '\u00A0' and not '\u201C' and not '\u201D' and not '\u2018' and not '\u2019';
+    }
+
     private static bool IsUrlSchemeAt(ReadOnlySpan<char> text, int valueStart, int slashIndex)
     {
         if (slashIndex <= valueStart || text[slashIndex - 1] != ':') {
@@ -708,8 +809,16 @@ internal ref struct JsonRepairStateMachine
             return false;
         }
 
-        ReadOnlySpan<char> scheme = text.Slice(valueStart, slashIndex - 1 - valueStart);
-        return UrlSchemes.IsKnown(scheme);
+        int schemeEnd = slashIndex - 1;
+        int schemeStart = schemeEnd;
+        while (schemeStart > valueStart && text[schemeStart - 1] is >= 'a' and <= 'z') {
+            schemeStart--;
+        }
+        if (schemeStart == schemeEnd) {
+            return false;
+        }
+
+        return UrlSchemes.IsKnown(text.Slice(schemeStart, schemeEnd - schemeStart));
     }
 
     private static bool IsUrlChar(char c)

@@ -32,6 +32,9 @@ public sealed record JsonRepairOptions
 
     /// <summary>
     /// Whether to insert missing commas between properties or array elements. Default is true.
+    /// An unquoted object value is also split when it is a single token and a later key follows
+    /// (<c>{a: b c: d}</c> becomes <c>{"a":"b","c":"d"}</c>). Prose is left as one string
+    /// (<c>{note: done. Reason: timeout}</c>, <c>{msg: the error was: timeout}</c>).
     /// </summary>
     public bool InsertMissingCommas { get; init; } = true;
 

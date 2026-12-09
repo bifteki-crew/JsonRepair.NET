@@ -39,6 +39,17 @@ changes, each patch is bug fixes only. Pin an exact minor in production.
 
 ### Changed
 
+- A missing comma between unquoted object members on one line is repaired on both
+  engines. `{a: b c: d}` becomes `{"a":"b","c":"d"}`. A colon that belongs to the
+  value stays put: `{a: hello: world}`, times such as `12:30`, and URL schemes
+  glued to that colon (`mailto:user@host`, `https://…`, `file:readme`). josdejong
+  jsonrepair v3.15.0 keeps `{a: b c: d}` as one string and throws on `{a: 12:30}`;
+  splitting the missing comma matches the more likely intent, and a time stays a
+  value. Text after a URL stays in the value (`see https://example.com today`).
+  The lookahead runs once per whitespace run, including a run of NBSP, so a long
+  gap stays linear. The split only happens when the value so far is a single
+  token: `{a: b c: d}` splits, while `{note: done. Reason: timeout}` and
+  `{msg: the error was: timeout}` stay one string. Corpus parity stays **215/427**.
 - Unquoted values inside an object or array now keep `/` and `+`. `{file: src/app.cs}`
   becomes `{"file":"src/app.cs"}`, `{path: a/b}` becomes `{"path":"a/b"}`, and
   `{lang: C++}` becomes `{"lang":"C++"}`. `//` and `/*` still start a comment at a
