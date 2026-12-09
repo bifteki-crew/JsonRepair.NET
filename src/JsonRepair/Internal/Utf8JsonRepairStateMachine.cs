@@ -12,6 +12,7 @@ internal ref struct Utf8JsonRepairStateMachine
     private ByteStack _structureStack;
     private byte _lastWrittenByte;
     private bool _pendingComma;
+    private bool _skippedWhitespace;
 
     public Utf8JsonRepairStateMachine(ReadOnlySpan<byte> input, JsonRepairOptions options, IBufferWriter<byte> writer, Span<byte> stackBuffer)
     {
@@ -74,11 +75,22 @@ internal ref struct Utf8JsonRepairStateMachine
                 }
 
                 if (b is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r') {
+                    // Remember the gap. Dropping it entirely would glue "fal\nse" into false and "n ull" into null.
+                    _skippedWhitespace = true;
                     index++;
                     continue;
                 }
 
-                // Strip single-line (//) and multi-line (/* */) comments
+                // U+00A0 NO-BREAK SPACE. The string engine already skips it via char.IsWhiteSpace.
+                if (IsNbspAt(_input, index)) {
+                    _skippedWhitespace = true;
+                    index += 2;
+                    continue;
+                }
+
+                // Strip single-line (//) and multi-line (/* */) comments. Do this before clearing the
+                // whitespace flag: a comment is itself a boundary, and whitespace before it must
+                // still separate the tokens on either side ("n /*x*/ull" must not become null).
                 if (b == (byte)'/' && _options.StripComments) {
                     byte next = index + 1 < _input.Length ? _input[index + 1] : (byte)0;
                     if (next == (byte)'/') {
@@ -86,6 +98,7 @@ internal ref struct Utf8JsonRepairStateMachine
                         while (index < _input.Length && _input[index] is not (byte)'\n' and not (byte)'\r') {
                             index++;
                         }
+                        _skippedWhitespace = true;
                         continue;
                     }
                     if (next == (byte)'*') {
@@ -99,9 +112,13 @@ internal ref struct Utf8JsonRepairStateMachine
                         else {
                             index = _input.Length; // Unterminated block comment at end of input
                         }
+                        _skippedWhitespace = true;
                         continue;
                     }
                 }
+
+                bool separatedByWhitespace = _skippedWhitespace;
+                _skippedWhitespace = false;
 
                 if (b is (byte)'"' or (byte)'\'') {
                     SeparateFromPreviousValue(expectedValue);
@@ -168,8 +185,10 @@ internal ref struct Utf8JsonRepairStateMachine
                     continue;
                 }
 
-                // Object key position: inside '{' and not after ':' — literals there are keys and must be quoted, not converted
+                // Object key position: inside '{' and not after ':' — literals there are keys and must be quoted, not converted.
+                // Unquoted text is quoted only inside an object or array. Root prose stays prose and fails validation.
                 bool inKeyPosition = _structureStack.Count > 0 && _structureStack.Peek() == (byte)'{' && !expectedValue;
+                bool quoteAsValue = !inKeyPosition && _structureStack.Count > 0;
 
                 // Check for non-standard literals (None, True, False, undefined, NaN)
                 if (_options.ConvertNonStandardLiterals && !inKeyPosition && TryMatchLiteral(_input, index, out ReadOnlySpan<byte> repairedLiteral, out int literalLen)) {
@@ -181,25 +200,72 @@ internal ref struct Utf8JsonRepairStateMachine
                     continue;
                 }
 
-                // Check for numbers
-                if (b is >= (byte)'0' and <= (byte)'9' or (byte)'-') {
+                // true/false/null stay literals. The word boundary keeps "trueble" a string.
+                if (!inKeyPosition && TryMatchStandardLiteral(_input, index, out ReadOnlySpan<byte> standardLiteral, out int standardLen)) {
                     SeparateFromPreviousValue(expectedValue);
                     FlushPendingComma();
-                    int len = GetNumberLength(_input, index);
-                    WriteBytes(_input.Slice(index, len));
+                    WriteBytes(standardLiteral);
+                    index += standardLen;
                     expectedValue = false;
-                    index += len;
                     continue;
                 }
 
-                // Check for unquoted keys/identifiers (including non-ASCII UTF-8 bytes >= 0x80)
-                if (b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (byte)'_' or >= 0x80) {
+                // A key may mix ASCII digits with Nd digits ({1١:1}). Values stay ASCII-only numbers.
+                if (inKeyPosition && (b is >= (byte)'0' and <= (byte)'9' or (byte)'-')) {
+                    int keyLen = GetNumericKeyLength(_input, index);
+                    if (keyLen > 0) {
+                        SeparateFromPreviousValue(expectedValue);
+                        FlushPendingComma();
+                        ReadOnlySpan<byte> keySpan = _input.Slice(index, keyLen);
+                        if (_options.QuoteUnquotedKeys) {
+                            WriteByte((byte)'"');
+                            WriteBytes(keySpan);
+                            WriteByte((byte)'"');
+                        }
+                        else {
+                            WriteBytes(keySpan);
+                        }
+                        index += keyLen;
+                        continue;
+                    }
+                }
+
+                // Check for numbers. JSON number values are ASCII digits only.
+                if (!inKeyPosition && (b is >= (byte)'0' and <= (byte)'9' or (byte)'-')) {
+                    int len = GetNumberLength(_input, index);
+                    // A digit run glued to more value text (a date, a UUID) is an unquoted string.
+                    // A pure number token, even an invalid one such as "2." or "0789", is left as a
+                    // number: repairing those is number normalization, a separate repair.
+                    if (len > 0 && !(quoteAsValue && ContinuesUnquotedValue(_input, index + len))) {
+                        SeparateFromPreviousValue(expectedValue);
+                        FlushPendingComma();
+                        // A comment between numbers must not glue them ("1/*x*/2" is not 12).
+                        // A comma flushed above already separates them; the space covers the root
+                        // when missing commas are not inserted and the comma was never written.
+                        if (separatedByWhitespace && IsNumberFusionChar(_lastWrittenByte)) {
+                            WriteByte((byte)' ');
+                        }
+                        WriteBytes(_input.Slice(index, len));
+                        expectedValue = false;
+                        index += len;
+                        continue;
+                    }
+                }
+
+                // Unquoted object keys stay identifiers (letters, digits, '_', '-', '$', non-ASCII).
+                if (inKeyPosition && b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (byte)'_' or (byte)'$' or >= 0x80) {
                     SeparateFromPreviousValue(expectedValue);
                     FlushPendingComma();
                     int len = GetIdentifierLength(_input, index);
+                    // An Nd-leading key may be numeric-shaped ("١.٢", "١e+٢") or an identifier ("١a").
+                    // The longer reading wins. Only BMP digits (at most 3 UTF-8 bytes) start a numeric
+                    // key here, matching the string engine, which sees a supplementary digit as a surrogate.
+                    if (UnicodeDigitByteLength(_input, index) is > 0 and < 4) {
+                        len = Math.Max(len, GetNumericKeyLength(_input, index));
+                    }
                     ReadOnlySpan<byte> identifier = _input.Slice(index, len);
 
-                    if (inKeyPosition && _options.QuoteUnquotedKeys) {
+                    if (_options.QuoteUnquotedKeys) {
                         WriteByte((byte)'"');
                         WriteBytes(identifier);
                         WriteByte((byte)'"');
@@ -215,7 +281,35 @@ internal ref struct Utf8JsonRepairStateMachine
                     continue;
                 }
 
+                // Unquoted string values inside an object or array: {a: hello world}, [a, b], https://...
+                if (quoteAsValue && (IsUnquotedValueStart(_input, index) || b is >= (byte)'0' and <= (byte)'9' or (byte)'-')) {
+                    int len = ScanUnquotedValueLength(_input, index);
+                    if (len > 0) {
+                        SeparateFromPreviousValue(expectedValue);
+                        FlushPendingComma();
+                        WriteQuoted(_input.Slice(index, len));
+                        expectedValue = false;
+                        index += len;
+                        continue;
+                    }
+                }
+
+                // Curly quotes end a value. Emit the three bytes raw so validation rejects them;
+                // converting typographic quotes is a separate repair.
+                if (IsCurlyQuoteAt(_input, index)) {
+                    WriteBytes(_input.Slice(index, 3));
+                    index += 3;
+                    continue;
+                }
+
+                // The string engine keeps one space between raw tokens. Without it, dropped
+                // whitespace or a comment fuses "n ull" into null, "fal\nse" into false, and
+                // "1/*x*/.2" into 1.2. A pending comma is written first, so it is the last byte checked.
                 FlushPendingComma();
+                if (separatedByWhitespace && NeedsTokenSeparator(_lastWrittenByte, b)) {
+                    WriteByte((byte)' ');
+                }
+
                 WriteByte(b);
                 index++;
             }
@@ -277,6 +371,7 @@ internal ref struct Utf8JsonRepairStateMachine
 
     private static int FindFirstJsonToken(ReadOnlySpan<byte> span)
     {
+        bool leadingUnquoted = false;
         for (int i = 0; i < span.Length; i++) {
             byte b = span[i];
 
@@ -321,22 +416,29 @@ internal ref struct Utf8JsonRepairStateMachine
                 return i;
             }
 
-            // Number start: only when not glued to a prose word (e.g. the "123" in "callback_123")
-            if (b is (>= (byte)'0' and <= (byte)'9') or (byte)'-') {
-                if (i == 0 || !IsIdentifierChar(span[i - 1])) {
-                    return i;
-                }
-            }
-
-            // Literal candidates: only a full literal with word boundary counts; otherwise skip the prose word
+            // Literal candidates: only a full literal with word boundary counts; otherwise skip the prose word.
+            // A literal after other unquoted text ("foo true") belongs to that text, not a new document.
             if (b is (byte)'t' or (byte)'f' or (byte)'n' or (byte)'T' or (byte)'F' or (byte)'N' or (byte)'u') {
-                if (TryMatchLiteral(span, i, out _, out _) || StartsWithStandardLiteral(span, i)) {
+                if (!leadingUnquoted && (TryMatchLiteral(span, i, out _, out _) || StartsWithStandardLiteral(span, i))) {
                     return i;
                 }
                 while (i < span.Length && IsIdentifierChar(span[i])) {
                     i++;
                 }
                 i--;
+                leadingUnquoted = true;
+            }
+            else if (IsUnquotedValueStart(span, i)) {
+                leadingUnquoted = true;
+            }
+
+            // Number start: only when not glued to a prose word (e.g. the "123" in "callback_123").
+            // A number inside leading unquoted text ("foo 2 bar") is part of that string; a later '{' or '['
+            // still wins above, so prose wrapped around an object is unchanged.
+            if (!leadingUnquoted && b is (>= (byte)'0' and <= (byte)'9') or (byte)'-') {
+                if (i == 0 || !IsIdentifierChar(span[i - 1])) {
+                    return i;
+                }
             }
         }
         return 0;
@@ -434,16 +536,61 @@ internal ref struct Utf8JsonRepairStateMachine
         return false;
     }
 
-    // Requires a word boundary after the literal so longer identifiers like "TrueStuff" are not corrupted
+    private static bool TryMatchStandardLiteral(ReadOnlySpan<byte> span, int index, out ReadOnlySpan<byte> replacement, out int length)
+    {
+        replacement = default;
+        length = 0;
+        ReadOnlySpan<byte> slice = span[index..];
+
+        if (MatchLiteralWord(slice, "true"u8)) {
+            replacement = "true"u8;
+            length = 4;
+            return true;
+        }
+        if (MatchLiteralWord(slice, "false"u8)) {
+            replacement = "false"u8;
+            length = 5;
+            return true;
+        }
+        if (MatchLiteralWord(slice, "null"u8)) {
+            replacement = "null"u8;
+            length = 4;
+            return true;
+        }
+
+        return false;
+    }
+
+    // A literal ends at whitespace or a value stop. "trueble" and "null@example.com" are one token;
+    // "@" and "©" are not boundaries, so the word is not taken as the literal and then split.
     private static bool MatchLiteralWord(ReadOnlySpan<byte> slice, ReadOnlySpan<byte> word)
     {
         return slice.StartsWith(word)
-            && (slice.Length == word.Length || !IsIdentifierChar(slice[word.Length]));
+            && (slice.Length == word.Length || IsValueTokenBoundary(slice, word.Length));
+    }
+
+    private static bool IsValueTokenBoundary(ReadOnlySpan<byte> slice, int index)
+    {
+        if ((uint)index >= (uint)slice.Length) {
+            return true;
+        }
+        byte b = slice[index];
+        if (b is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r') {
+            return true;
+        }
+        if (IsNbspAt(slice, index) || IsCurlyQuoteAt(slice, index)) {
+            return true;
+        }
+        // // and /* end a literal. A single '/' does not, so "true/x" stays one unquoted value.
+        if (b == (byte)'/' && index + 1 < slice.Length && slice[index + 1] is (byte)'/' or (byte)'*') {
+            return true;
+        }
+        return IsUnquotedValueStop(b);
     }
 
     private static bool IsIdentifierChar(byte b)
     {
-        return b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'0' and <= (byte)'9') or (byte)'_' or (byte)'-' or >= 0x80;
+        return b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'0' and <= (byte)'9') or (byte)'_' or (byte)'-' or (byte)'$' or >= 0x80;
     }
 
     private static int GetNumberLength(ReadOnlySpan<byte> span, int start)
@@ -461,12 +608,50 @@ internal ref struct Utf8JsonRepairStateMachine
         return len;
     }
 
+    // Object keys keep Nd digits that follow an ASCII number ("1١"), which are not JSON number values.
+    private static int GetNumericKeyLength(ReadOnlySpan<byte> span, int start)
+    {
+        int len = 0;
+        while (start + len < span.Length) {
+            byte b = span[start + len];
+            if (b is (>= (byte)'0' and <= (byte)'9') or (byte)'.' or (byte)'-' or (byte)'+' or (byte)'e' or (byte)'E') {
+                len++;
+                continue;
+            }
+            int digitBytes = UnicodeDigitByteLength(span, start + len);
+            if (digitBytes == 0) {
+                break;
+            }
+            len += digitBytes;
+        }
+        return len;
+    }
+
+    private static int UnicodeDigitByteLength(ReadOnlySpan<byte> span, int index)
+    {
+        if ((uint)index >= (uint)span.Length) {
+            return 0;
+        }
+        if (System.Text.Rune.DecodeFromUtf8(span[index..], out System.Text.Rune rune, out int bytes) != System.Buffers.OperationStatus.Done) {
+            return 0;
+        }
+        if (rune.Value > '9' && System.Text.Rune.IsDigit(rune)) {
+            return bytes;
+        }
+        return 0;
+    }
+
+    private static bool IsNumberFusionChar(byte b)
+    {
+        return b is (>= (byte)'0' and <= (byte)'9') or (byte)'.' or (byte)'-' or (byte)'+' or (byte)'e' or (byte)'E';
+    }
+
     private static int GetIdentifierLength(ReadOnlySpan<byte> span, int start)
     {
         int len = 0;
         while (start + len < span.Length) {
             byte b = span[start + len];
-            if (b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'0' and <= (byte)'9') or (byte)'_' or (byte)'-' or >= 0x80) {
+            if (b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'0' and <= (byte)'9') or (byte)'_' or (byte)'-' or (byte)'$' or >= 0x80) {
                 len++;
             }
             else {
@@ -474,6 +659,152 @@ internal ref struct Utf8JsonRepairStateMachine
             }
         }
         return len;
+    }
+
+    // ',' '[' ']' '{' '}' CR LF and quotes end an unquoted value. '/' and '+' continue one
+    // (paths, C++). ':' does not end one either: colons belong inside values and only terminate keys.
+    private static bool IsUnquotedValueStop(byte b)
+    {
+        return b is (byte)',' or (byte)'[' or (byte)']' or (byte)'{' or (byte)'}' or (byte)'\n' or (byte)'\r' or (byte)'"' or (byte)'\'';
+    }
+
+    private static bool IsUnquotedValueStart(ReadOnlySpan<byte> input, int index)
+    {
+        if ((uint)index >= (uint)input.Length || IsCurlyQuoteAt(input, index)) {
+            return false;
+        }
+        byte b = input[index];
+        return b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (byte)'_' or (byte)'$' or >= 0x80;
+    }
+
+    private static bool ContinuesUnquotedValue(ReadOnlySpan<byte> input, int index)
+    {
+        if ((uint)index >= (uint)input.Length) {
+            return false;
+        }
+        byte b = input[index];
+        if (b is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r') {
+            return false;
+        }
+        // U+00A0 is whitespace, so [1\u00A0] stays a number. A curly quote ends the value.
+        if (IsNbspAt(input, index) || IsCurlyQuoteAt(input, index)) {
+            return false;
+        }
+        // // and /* end the number. A single '/' continues it ("1/2" is text, not a comment).
+        if (b == (byte)'/' && index + 1 < input.Length && input[index + 1] is (byte)'/' or (byte)'*') {
+            return false;
+        }
+        return !IsUnquotedValueStop(b);
+    }
+
+    private static int ScanUnquotedValueLength(ReadOnlySpan<byte> input, int start)
+    {
+        int i = start;
+        bool inUrl = false;
+        while (i < input.Length) {
+            if (!inUrl) {
+                if (IsUnquotedValueStop(input[i]) || IsCurlyQuoteAt(input, i)) {
+                    break;
+                }
+
+                // // and /* start a comment only at a token boundary. scheme:// enters the URL.
+                if (input[i] == (byte)'/' && i + 1 < input.Length && input[i + 1] is (byte)'/' or (byte)'*') {
+                    if (input[i + 1] == (byte)'/' && IsUrlSchemeAt(input, start, i)) {
+                        inUrl = true;
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            else if (!IsUrlChar(input[i])) {
+                // Apostrophes are URL characters, so they must not use the general value stop.
+                break;
+            }
+
+            i++;
+        }
+
+        while (i > start && input[i - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n') {
+            i--;
+        }
+
+        return i - start;
+    }
+
+    private static bool IsUrlSchemeAt(ReadOnlySpan<byte> text, int valueStart, int slashIndex)
+    {
+        if (slashIndex <= valueStart || text[slashIndex - 1] != (byte)':') {
+            return false;
+        }
+        if ((uint)slashIndex + 1 >= (uint)text.Length || text[slashIndex + 1] != (byte)'/') {
+            return false;
+        }
+
+        ReadOnlySpan<byte> scheme = text.Slice(valueStart, slashIndex - 1 - valueStart);
+        return UrlSchemes.IsKnown(scheme);
+    }
+
+    // U+201C, U+201D, U+2018, U+2019. The leading byte alone is not enough: many other characters share E2.
+    private static bool IsCurlyQuoteAt(ReadOnlySpan<byte> input, int index)
+    {
+        if ((uint)index + 2 >= (uint)input.Length || input[index] != 0xE2 || input[index + 1] != 0x80) {
+            return false;
+        }
+        byte third = input[index + 2];
+        return third is 0x9C or 0x9D or 0x98 or 0x99;
+    }
+
+    private static bool IsNbspAt(ReadOnlySpan<byte> input, int index)
+    {
+        return (uint)index + 1 < (uint)input.Length && input[index] == 0xC2 && input[index + 1] == 0xA0;
+    }
+
+    private static bool IsAsciiLetterOrDigit(byte b)
+    {
+        return b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'0' and <= (byte)'9');
+    }
+
+    // Two raw tokens on either side of a gap need a space when joining them would form one
+    // token: letters and digits ("n ull"), or number characters ("1" and ".2", "1e" and "+2").
+    private static bool NeedsTokenSeparator(byte previous, byte next)
+    {
+        return (IsAsciiLetterOrDigit(previous) && IsAsciiLetterOrDigit(next))
+            || (IsNumberFusionChar(previous) && IsNumberFusionChar(next));
+    }
+
+    private static bool IsUrlChar(byte b)
+    {
+        return b is (>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'0' and <= (byte)'9')
+            or (byte)'-' or (byte)'.' or (byte)'_' or (byte)'~' or (byte)':' or (byte)'/' or (byte)'?' or (byte)'#'
+            or (byte)'@' or (byte)'!' or (byte)'$' or (byte)'&' or (byte)'\'' or (byte)'(' or (byte)')'
+            or (byte)'*' or (byte)'+' or (byte)';' or (byte)'=' or (byte)'%';
+    }
+
+    private void WriteQuoted(ReadOnlySpan<byte> value)
+    {
+        WriteByte((byte)'"');
+        for (int i = 0; i < value.Length; i++) {
+            byte b = value[i];
+            switch (b) {
+                case (byte)'"': WriteString("\\\""); break;
+                case (byte)'\\': WriteString("\\\\"); break;
+                case (byte)'\b': WriteString("\\b"); break;
+                case (byte)'\f': WriteString("\\f"); break;
+                case (byte)'\n': WriteString("\\n"); break;
+                case (byte)'\r': WriteString("\\r"); break;
+                case (byte)'\t': WriteString("\\t"); break;
+                default:
+                    if (b < 32) {
+                        WriteHexEscape(b);
+                    }
+                    else {
+                        WriteByte(b);
+                    }
+                    break;
+            }
+        }
+        WriteByte((byte)'"');
     }
 
     private void WriteByte(byte b)
